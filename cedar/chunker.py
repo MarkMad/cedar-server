@@ -82,6 +82,9 @@ _SENT_SPLIT = re.compile(r'(?<=[.!?])(["\'”’)\]]?)\s+(?=[\"\'“‘(\[A-Z0-9
 
 def _clean_paragraph(text: str) -> str:
     text = _HYPHEN_BREAK.sub(r"\1\2", text)
+    # Runs of spaces go first: _NEWLINES rescans a long run from every position
+    # in it, which is quadratic on text that is mostly spaces.
+    text = _MULTISPACE.sub(" ", text)
     text = _NEWLINES.sub(" ", text)
     text = _MULTISPACE.sub(" ", text)
     return text.strip()
@@ -110,15 +113,18 @@ def _split_sentences(paragraph: str) -> List[str]:
         closer = tokens[i + 1] if i + 1 < len(tokens) else ""
         pieces.append((chunk + (closer or "")).strip())
         i += 2
-    # Merge across false splits caused by abbreviations.
-    merged: List[str] = []
+    # Merge across false splits caused by abbreviations. Only the last piece can
+    # hold the abbreviation, so a long run ("A. A. A. ...") is collected and
+    # joined once instead of being rescanned and copied for every piece.
+    runs: List[List[str]] = []
     for p in pieces:
         if not p:
             continue
-        if merged and _looks_like_abbrev(merged[-1]):
-            merged[-1] = merged[-1] + " " + p
+        if runs and _looks_like_abbrev(runs[-1][-1]):
+            runs[-1].append(p)
         else:
-            merged.append(p)
+            runs.append([p])
+    merged = [" ".join(run) for run in runs]
     # Keep multi-sentence quoted dialogue together ('"Stop. Listen," she
     # said.') so the voice doesn't take a full sentence pause mid-quote.
     # Capped at CHUNK_MAX_CHARS — a page-long quotation still splits.
@@ -620,13 +626,21 @@ def chunk_plain_text(title: str, text: str, *,
 
 # --- Article (markdown) chunking: headings + paragraphs + inline images -------
 
-_MD_IMG = re.compile(r"!\[([^\]]*)\]\(\s*(<[^>]+>|[^)\s]+)[^)]*\)")
-_MD_LINK = re.compile(r"(?<!!)\[([^\]]*)\]\([^)]*\)")
-_MD_HEAD = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+# This text comes from whoever wrote the page or the book, and one regex call
+# holds the interpreter lock until it returns, so these must stay linear on any
+# input. Two things keep them so: a label or <url> stops at the next opener
+# rather than running past it, and the patterns are only applied up to the last
+# possible closer (_closed), so an unclosed opener never scans to the end.
+_MD_IMG = re.compile(r"!\[([^\[\]]*)\]\(\s*(<[^<>]+>|[^)\s]+)[^)]*\)")
+_MD_LINK = re.compile(r"(?<!!)\[([^\[\]]*)\]\([^)]*\)")
+_MD_HEAD = re.compile(r"^(#{1,6})\s+(\S.*)$")  # matched against stripped text
 _MD_EMPH = re.compile(r"(\*\*|\*|`)(.+?)\1", re.DOTALL)
 # Underscore emphasis only counts at a word edge: in snake_case_name the
 # underscores are part of the word, and deleting them changes what is read out.
-_MD_EMPH_US = re.compile(r"(?<!\w)(__|_)(.+?)\1(?!\w)", re.DOTALL)
+# One pattern per marker, so each can be cut at its own last closer.
+_MD_STRONG_US = re.compile(r"(?<!\w)__(.+?)__(?!\w)", re.DOTALL)
+_MD_EMPH_US = re.compile(r"(?<!\w)_(.+?)_(?!\w)", re.DOTALL)
+_US_CLOSER = re.compile(r"_(?!\w)")
 _MD_BLOCK = re.compile(r"\n[ \t]*\n")
 # Shortest body paragraph eligible for whole-document dedup. Anything shorter is
 # kept even when repeated — short lines legitimately recur in real books.
@@ -650,11 +664,29 @@ def _img_url_ok(url: str) -> bool:
     return True
 
 
+def _closed(text: str) -> tuple[str, str]:
+    """`text` split after its last ")": no link or image can end beyond it."""
+    cut = text.rfind(")") + 1
+    return text[:cut], text[cut:]
+
+
+def _strip_underscores(text: str) -> str:
+    """Drop __strong__ and _emphasis_ markers that sit at word edges."""
+    for pattern, width in ((_MD_STRONG_US, 2), (_MD_EMPH_US, 1)):
+        cut = 0
+        for m in _US_CLOSER.finditer(text):
+            if width == 1 or text[m.start() - 1:m.start()] == "_":
+                cut = m.end()
+        text = pattern.sub(r"\1", text[:cut]) + text[cut:]
+    return text
+
+
 def _strip_inline_md(text: str) -> str:
     """Markdown -> plain reading text: drop links to their label, strip emphasis."""
-    text = _MD_LINK.sub(r"\1", text)
+    head, tail = _closed(text)
+    text = _MD_LINK.sub(r"\1", head) + tail
     for _ in range(3):  # nested emphasis, a couple of passes
-        new = _MD_EMPH_US.sub(r"\2", _MD_EMPH.sub(r"\2", text))
+        new = _strip_underscores(_MD_EMPH.sub(r"\2", text))
         if new == text:
             break
         text = new
@@ -683,12 +715,13 @@ def chunk_article(title: str, markdown: str, base_url: str = "") -> ExtractResul
         if not block:
             continue
         # Pull any images out first — they anchor before the next emitted sentence.
-        for alt, url in _MD_IMG.findall(block):
+        linked, rest = _closed(block)
+        for alt, url in _MD_IMG.findall(linked):
             u = _abs_url(base_url, url)
             if u and u not in seen_img and _img_url_ok(u):
                 seen_img.add(u)
                 media.append(MediaItem(ord=len(media), anchor_idx=idx, src_url=u, alt=alt.strip()))
-        text = _MD_IMG.sub("", block).strip()
+        text = (_MD_IMG.sub("", linked) + rest).strip()
         if not text:
             continue
 

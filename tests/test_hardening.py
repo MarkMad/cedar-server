@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -107,6 +108,23 @@ def test_underscores_inside_words_survive_markdown_stripping():
 def test_underscore_emphasis_at_word_edges_is_still_stripped():
     assert chunker._strip_inline_md("an _emphasised_ word") == "an emphasised word"
     assert chunker._strip_inline_md("a __bold__ move, and *stars* too") == "a bold move, and stars too"
+    assert chunker._strip_inline_md("_a __nested__ one_ and [a link](http://x) (aside") == \
+        "a nested one and a link (aside"
+
+
+@pytest.mark.parametrize("payload", [
+    "[" * 200_000, "![" * 100_000, "[](" * 70_000, "![](<" * 40_000, "![](<)" * 33_000 + "x",
+    " _a" * 70_000, " __a_ " * 33_000, "A. " * 70_000, '"A. ' * 50_000,
+    "a" + " " * 200_000 + "b", "#" + " " * 200_000 + "b\nc",
+], ids=["brackets", "images", "open-links", "open-urls", "closed-urls", "underscores",
+        "double-underscores", "initials", "quoted-initials", "spaces", "heading-spaces"])
+def test_crafted_text_is_chunked_in_linear_time(payload):
+    """Each of these took minutes or more when the patterns were quadratic, with
+    the interpreter lock held for most of it. The limit is generous for slow CI."""
+    started = time.perf_counter()
+    chunker.chunk_article("t", payload)
+    chunker.chunk_plain_text("t", payload)
+    assert time.perf_counter() - started < 5
 
 
 def test_every_line_of_a_blockquote_loses_its_marker():
