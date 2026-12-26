@@ -16,7 +16,7 @@ def test_the_route_passes_the_opt_in_through(client):
 
 
 def test_timing_is_dropped_unless_requested(monkeypatch):
-    async def fresh(text, voice):
+    async def fresh(text, voice, store=True):
         return {"duration": 2.0, "timing": tts._timing_payload(False, 0.1, 0.5, 0.2, 2.0, 0.4)}
     monkeypatch.setattr(tts, "_synthesize", fresh)
 
@@ -27,7 +27,7 @@ def test_timing_is_dropped_unless_requested(monkeypatch):
 
 
 def test_a_cache_hit_has_no_real_time_factor(monkeypatch):
-    async def hit(text, voice):
+    async def hit(text, voice, store=True):
         return {"duration": 1.5, "cached": True}
     monkeypatch.setattr(tts, "_synthesize", hit)
 

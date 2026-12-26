@@ -27,7 +27,7 @@ def test_prefetch_is_serial_and_cached_audio_bypasses_queue(monkeypatch):
         monkeypatch.setattr(tts, "_read_cache",
                             lambda key: {"cached": True} if key == hit else None)
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             calls.append(text)
             started.set()
             await release.wait()
@@ -54,7 +54,7 @@ def test_live_page_starts_next_clips_before_playback_requests_them(monkeypatch):
         cache = {}
         monkeypatch.setattr(tts, "_read_cache", lambda key: cache.get(key))
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             calls.append(text)
             started.set()
             await release.wait()
@@ -89,7 +89,7 @@ def test_disconnected_caller_does_not_cancel_shared_synthesis(monkeypatch):
         started, release = asyncio.Event(), asyncio.Event()
         calls = []
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             calls.append(text)
             started.set()
             await release.wait()
@@ -125,7 +125,7 @@ def test_foreground_promotes_prefetch_and_takes_next_slot(monkeypatch):
         started, release = asyncio.Event(), asyncio.Event()
         calls = []
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             calls.append(text)
             started.set()
             if text == "Active sentence":
@@ -154,7 +154,7 @@ def test_seek_drops_pending_but_keeps_running_inference_and_cache(monkeypatch):
         started, release = asyncio.Event(), asyncio.Event()
         monkeypatch.setattr(tts, "_read_cache", lambda key: cache.get(key))
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             calls.append(text)
             if text == "Active sentence":
                 started.set()
@@ -184,7 +184,7 @@ def test_lookahead_backlog_and_window_state_are_globally_bounded(monkeypatch):
         monkeypatch.setattr(tts, "_read_cache", lambda key: None)
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             started.set()
             await release.wait()
             return {}
@@ -215,7 +215,7 @@ def test_lookahead_and_demand_share_configured_concurrency(monkeypatch):
         calls = []
         active, peak = 0, 0
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             nonlocal active, peak
             calls.append(text)
             active += 1
@@ -245,7 +245,7 @@ def test_voice_switch_clears_old_pending_and_disabled_lookahead_does_nothing(mon
         monkeypatch.setattr(tts, "_read_cache", lambda key: None)
         started = asyncio.Event()
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             started.set()
             await asyncio.Event().wait()
 
@@ -270,7 +270,7 @@ def test_failed_speculation_releases_slot_and_foreground_can_retry(monkeypatch, 
         monkeypatch.setattr(tts, "_read_cache", lambda key: None)
         calls = []
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             calls.append(text)
             if len(calls) == 1:
                 raise RuntimeError("Secret source text")
@@ -292,7 +292,7 @@ def test_synthesis_timing_logs_no_source_text(monkeypatch, caplog):
     async def run():
         monkeypatch.setattr(tts, "_read_cache", lambda key: None)
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             return {"duration": 2.0, "_timing": (0.2, 0.1)}
 
         monkeypatch.setattr(tts, "_synth_uncached", synth)

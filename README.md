@@ -718,6 +718,8 @@ curl http://localhost:8000/v1/audio/speech \
 - `model`, `speed` and `instructions` are accepted and ignored.
 - Your [word substitutions](#word-substitutions) apply here too.
 - Errors come back in OpenAI's `{"error": {...}}` shape.
+- Audio made for this API is not added to the disk cache, so this key cannot fill
+  the disk. A sentence the reader has already cached is still served from there.
 - There is no word timing in this API; use `/api/live/tts` for that.
 
 ### Optional Pocket stream for Android clients
@@ -785,10 +787,11 @@ network call on stop, seek, or voice change. A standalone player may instead use
 Streaming supplies no word timestamps, estimated highlighting, or disk-cache
 entry. It uses the same `CEDAR_TTS_CONCURRENCY` slots and foreground FIFO queue
 as complete speech requests, ahead of pending lookahead work. The absolute
-`CEDAR_TTS_TIMEOUT` deadline includes queue wait, upstream reads, and server
-backpressure (default 120 seconds). Each stream buffers at most two outgoing
-frames, accepts at most 64 KiB of WAV headers and 14,400,000 PCM bytes (five
-minutes), and releases its slot on completion, error, timeout, or disconnect.
+`CEDAR_TTS_TIMEOUT` deadline includes queue wait, upstream reads, and delivery to
+the client (default 120 seconds). Cedar buffers what the client has not read yet,
+so a slow client does not hold the slot: it is released when the engine finishes,
+or on error, timeout, or disconnect. A stream accepts at most 64 KiB of WAV headers
+and 14,400,000 PCM bytes (five minutes), and unread audio is dropped at the deadline.
 First-audio timing is logged as `tts stream first_audio` with `queue_s` and
 `first_pcm_s`; metadata receipt alone does not measure first playable audio.
 PCM plus base64 uses more bandwidth than the existing MP3 response. Reverse

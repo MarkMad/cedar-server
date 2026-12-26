@@ -399,6 +399,46 @@ def test_synthesis_speaks_the_rule_and_lights_the_original_word(monkeypatch, tmp
     assert "edits" not in result
 
 
+@pytest.mark.parametrize("how", ["demand", "prefetch"])
+def test_a_rule_changed_while_queued_does_not_poison_the_cache(monkeypatch, tmp_path, how):
+    """A clip is filed under the words it was asked for, so those are the words
+    the engine must be given, whatever the rules say by the time it runs."""
+    monkeypatch.setattr(tts, "_CACHE", tmp_path)
+    monkeypatch.setattr(tts, "_probe", lambda: False)
+    monkeypatch.setattr(tts, "TTS_CONCURRENCY", 1)
+    monkeypatch.setattr(tts, "TTS_LOOKAHEAD", 1)
+    said = []
+
+    async def run():
+        release = asyncio.Event()
+
+        async def ask(text, voice, fmt):
+            said.append(text)
+            await release.wait()
+            return tts._SILENCE_MP3, []
+
+        monkeypatch.setattr(tts, "_ask_kokoro", ask)
+        first = asyncio.create_task(_synthesize("First one.", "af_heart"))
+        while not said:
+            await asyncio.sleep(0)
+        if how == "demand":
+            queued = asyncio.create_task(_synthesize("Kokoro speaks.", "af_heart"))
+            while not tts._demand:
+                await asyncio.sleep(0)
+        else:
+            token = tts.begin_document_request(1, "af_heart")
+            tts.prefetch_document(1, "af_heart", token, ["Kokoro speaks."])
+            queued = next(reversed(tts._inflight.values()))
+        settings.put("substitutions", {"*": {"Kokoro": "Other"}})
+        release.set()
+        await asyncio.gather(first, queued)
+        settings.put("substitutions", {})
+        assert (await _synthesize("Kokoro speaks.", "af_heart"))["cached"] is True
+
+    asyncio.run(run())
+    assert said == ["First one.", "Kokoro speaks."]
+
+
 def test_the_pocket_stream_says_the_substitution(monkeypatch):
     settings.put("substitutions", {"en": {"Kokoro": "Koh-KOH-roh"}})
     calls = []

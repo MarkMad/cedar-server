@@ -29,7 +29,8 @@ AUTH = {"Authorization": f"Bearer {KEY}"}
 TTS_AUTH = {"Authorization": f"Bearer {os.environ['CEDAR_TTS_KEY']}"}
 
 
-async def _fake_synthesize(text: str, voice: str, speed: float = 1.0, timing: bool = False) -> dict:
+async def _fake_synthesize(text: str, voice: str, speed: float = 1.0, timing: bool = False,
+                           store: bool = True) -> dict:
     words = text.split()
     step = 0.3
     extra = {"timing": {"cached": False, "rtf": 0.1}} if timing else {}

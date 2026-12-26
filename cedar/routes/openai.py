@@ -5,7 +5,9 @@ audio, so an OpenAI SDK, Open WebUI and the like can use Cedar's voices by
 pointing ``base_url`` here. It is gated by the TTS key (``CEDAR_TTS_KEY``), not
 the owner key, so such a client can never reach the library (see main._gate).
 
-mp3 comes from the same cached synthesis the reader uses; wav and pcm come from
+mp3 comes from the synthesis the reader uses and may be served from its cache,
+but adds nothing to it: that cache is unbounded by default, and this key should
+not be able to fill the owner's disk. wav and pcm come from
 ``tts.synthesize_raw``, the engine's own audio. Both apply the owner's word
 substitutions. ``speed``, ``model`` and ``instructions`` are accepted and
 ignored, as the engine path ignores speed today.
@@ -124,7 +126,7 @@ async def speech(body: SpeechIn):
 
     try:
         if fmt == "mp3":
-            audio = b"".join([base64.b64decode((await tts.synthesize(c, voice))["audio_b64"])
+            audio = b"".join([base64.b64decode((await tts.synthesize(c, voice, store=False))["audio_b64"])
                               for c in chunks])
         else:
             params, pcm = await _wav_parts(chunks, voice)

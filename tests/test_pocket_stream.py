@@ -167,19 +167,48 @@ def test_output_limit_and_absolute_deadline(monkeypatch):
     asyncio.run(run())
 
 
-def test_slow_consumer_backpressure_expires_and_releases_slot(monkeypatch):
+def test_stalled_consumer_does_not_hold_the_slot(monkeypatch):
     async def run():
-        monkeypatch.setattr(tts, "TTS_TIMEOUT", 0.05)
-        source = Source([wav(b"\0\0" * 20000, declared=2_000_000_000)])
+        pcm = b"\1\0" * 20000
+        source = Source([wav(pcm, declared=2_000_000_000)])
         backend(monkeypatch, source)
+
+        async def synth(key, text, voice, **_):
+            return {"audio_b64": "audio"}
+
+        monkeypatch.setattr(tts, "_synth_uncached", synth)
         stream = tts.stream_pocket("Hello", VOICE)
         assert json.loads(await anext(stream))["type"] == "metadata"
-        job = next(iter(tts._active.values()))
-        await asyncio.wait_for(asyncio.shield(job), 1)
-        assert source.closed and not tts._active
+        # The client reads nothing more, and someone else still gets served.
+        other = await asyncio.wait_for(_synthesize("Normal", "af_heart"), 1)
+        assert other["audio_b64"] == "audio" and source.closed
+        # The slow client loses nothing for having been slow.
         rest = [json.loads(frame) async for frame in stream]
-        assert len(rest) <= 3  # At most two audio frames plus the terminal error.
-        assert rest[-1]["type"] == "error"
+        assert b"".join(base64.b64decode(f["audio_b64"]) for f in rest[:-1]) == pcm
+        assert rest[-1]["type"] == "end" and rest[-1]["pcm_bytes"] == len(pcm)
+    asyncio.run(run())
+
+
+def test_stalled_consumer_loses_its_buffer_at_the_deadline(monkeypatch):
+    async def run():
+        monkeypatch.setattr(tts, "TTS_TIMEOUT", 0.05)
+        queues = []
+
+        class Queue(asyncio.Queue):
+            def __init__(self, *args):
+                super().__init__(*args)
+                queues.append(self)
+
+        monkeypatch.setattr(tts.asyncio, "Queue", Queue)
+        backend(monkeypatch, Source([wav(b"\0\0" * 20000, declared=2_000_000_000)]))
+        stream = tts.stream_pocket("Hello", VOICE)
+        assert json.loads(await anext(stream))["type"] == "metadata"
+        await until(lambda: not tts._active)
+        assert queues[0].qsize() > 2
+        await asyncio.sleep(0.1)
+        assert queues[0].empty()
+        rest = [json.loads(frame) async for frame in stream]
+        assert rest == [{"type": "error", "code": "voice_service_failed"}]
     asyncio.run(run())
 
 
@@ -187,7 +216,7 @@ def test_queue_deadline_expires_without_starting_upstream(monkeypatch):
     async def run():
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             started.set()
             await release.wait()
             return {}
@@ -230,7 +259,7 @@ def test_stream_waits_for_normal_job_and_precedes_speculation(monkeypatch):
         gate, started = asyncio.Event(), asyncio.Event()
         order = []
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             order.append(text)
             if text == "Normal":
                 started.set()
@@ -263,7 +292,7 @@ def test_normal_waits_for_stream_and_cancel_releases_slot(monkeypatch):
         await anext(stream)
         calls = []
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             calls.append(text)
             return {}
 
@@ -281,7 +310,7 @@ def test_cancel_queued_stream_does_not_start_upstream(monkeypatch):
     async def run():
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def synth(key, text, voice):
+        async def synth(key, text, voice, **_):
             started.set()
             await release.wait()
             return {}

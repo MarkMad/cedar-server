@@ -999,8 +999,13 @@ class _SynthesisJob:
     text: str
     voice: str
     future: asyncio.Future
+    # What the rules made of `text` when `key` was built from it. Planning again
+    # when the job runs would file new words under the old key if a rule changed
+    # while it was queued.
+    plan: tuple[str, List[substitute.Edit]]
     queued_at: float = field(default_factory=time.monotonic)
     foreground: bool = False
+    store: bool = True  # False: leave nothing in the disk cache
     owners: set[tuple[int, str]] = field(default_factory=set)
 
 
@@ -1037,11 +1042,12 @@ def _retrieve_exception(future: asyncio.Future) -> None:
         future.exception()
 
 
-def _new_job(key: str, text: str, voice: str, *, foreground: bool) -> _SynthesisJob:
+def _new_job(key: str, text: str, voice: str, plan: tuple[str, List[substitute.Edit]], *,
+             foreground: bool, store: bool = True) -> _SynthesisJob:
     future = asyncio.get_running_loop().create_future()
     future.add_done_callback(_retrieve_exception)
     _inflight[key] = future
-    return _SynthesisJob(key, text, voice, future, foreground=foreground)
+    return _SynthesisJob(key, text, voice, future, plan, foreground=foreground, store=store)
 
 
 def _dispatch() -> None:
@@ -1078,12 +1084,17 @@ def pocket_streaming_available(voice: str | None) -> bool:
 
 
 async def _run_stream_job(job: _StreamJob) -> None:
-    """Own one shared inference slot, with bounded backpressure and lifetime."""
+    """Own one shared inference slot for as long as the engine is producing.
+
+    Frames are queued without waiting for the client, so one that reads slowly
+    or stops reading cannot keep the slot from everyone else. What can pile up
+    is bounded by wav_pcm's MAX_PCM_BYTES, and stream_pocket drops it at the
+    deadline."""
     started = time.monotonic()
     total, frames, first_pcm_s = 0, 0, None
     try:
-        # Includes queue wait and slow consumers, rather than resetting on each
-        # upstream read. httpx's ordinary timeout alone permits endless trickles.
+        # Includes queue wait, rather than resetting on each upstream read.
+        # httpx's ordinary timeout alone permits endless trickles.
         remaining = TTS_TIMEOUT - (started - job.queued_at)
         if remaining <= 0:
             raise TimeoutError("Stream expired in queue")
@@ -1096,24 +1107,23 @@ async def _run_stream_job(job: _StreamJob) -> None:
                 # network buffer before forwarding the first playable samples.
                 async for pcm in wav_pcm(response.aiter_bytes(chunk_size=2048)):
                     if pcm is None:
-                        await job.queue.put({"type": "metadata", "version": 1,
-                                             "format": "pcm_s16le", "sample_rate": 24_000,
-                                             "channels": 1, "voice": job.voice})
+                        job.queue.put_nowait({"type": "metadata", "version": 1,
+                                              "format": "pcm_s16le", "sample_rate": 24_000,
+                                              "channels": 1, "voice": job.voice})
                         continue
                     if first_pcm_s is None:
                         first_pcm_s = time.monotonic() - started
                         log.info("tts stream first_audio queue_s=%.3f first_pcm_s=%.3f",
                                  started - job.queued_at, first_pcm_s)
-                    await job.queue.put({"type": "audio", "seq": frames, "sample_offset": total // 2,
-                                         "audio_b64": base64.b64encode(pcm).decode("ascii")})
+                    job.queue.put_nowait({"type": "audio", "seq": frames, "sample_offset": total // 2,
+                                          "audio_b64": base64.b64encode(pcm).decode("ascii")})
                     frames += 1
                     total += len(pcm)
         end = {"type": "end", "audio_frames": frames, "pcm_bytes": total,
                "samples": total // 2, "duration": total / 48_000}
         elapsed = time.monotonic() - started
         if job.timing:
-            # Elapsed includes time spent waiting on a slow consumer (the queue
-            # is bounded), so this is the rate the client actually received.
+            # The engine's own rate: a slow client does not slow it down.
             end["timing"] = {"queue_s": round(started - job.queued_at, 3),
                              "first_pcm_s": None if first_pcm_s is None else round(first_pcm_s, 3),
                              "elapsed_s": round(elapsed, 3), "audio_s": round(end["duration"], 3),
@@ -1144,7 +1154,7 @@ async def stream_pocket(text: str, voice: str, timing: bool = False) -> AsyncIte
     # back: it is PCM and nothing else.
     spoken, _ = substitute.plan(text, None, voice, engine_of(voice))
     future = asyncio.get_running_loop().create_future()
-    job = _StreamJob("stream:" + uuid.uuid4().hex, spoken, voice, future, asyncio.Queue(maxsize=2),
+    job = _StreamJob("stream:" + uuid.uuid4().hex, spoken, voice, future, asyncio.Queue(),
                      timing=timing)
     if _closing:
         yield b'{"type":"error","code":"voice_service_failed"}\n'
@@ -1152,8 +1162,22 @@ async def stream_pocket(text: str, voice: str, timing: bool = False) -> AsyncIte
     _demand[job.key] = job
     _dispatch()
     deadline = job.queued_at + TTS_TIMEOUT
+    expired = False
+
+    def expire() -> None:
+        # A timer, not a check in the loop: a client that has stopped reading
+        # leaves this generator suspended, holding everything still queued.
+        nonlocal expired
+        expired = True
+        while not job.queue.empty():
+            job.queue.get_nowait()
+
+    timer = asyncio.get_running_loop().call_later(TTS_TIMEOUT, expire)
     try:
         while True:
+            if expired:
+                terminal = {"type": "error", "code": "voice_service_failed"}
+                break
             try:
                 frame = job.queue.get_nowait()
             except asyncio.QueueEmpty:
@@ -1176,6 +1200,7 @@ async def stream_pocket(text: str, voice: str, timing: bool = False) -> AsyncIte
                     await asyncio.gather(read, return_exceptions=True)
             yield (json.dumps(frame, separators=(",", ":")) + "\n").encode()
     finally:
+        timer.cancel()
         _demand.pop(job.key, None)
         task = _active.get(job.key)
         if task is not None:
@@ -1287,7 +1312,8 @@ async def _run_job(job: _SynthesisJob) -> None:
         # Per-read HTTP timeouts alone allow a trickling response to run forever.
         async with asyncio.timeout(TTS_TIMEOUT):
             cached = await asyncio.to_thread(_read_cache, job.key)
-            result = cached if cached is not None else await _synth_uncached(job.key, job.text, job.voice)
+            result = cached if cached is not None else await _synth_uncached(
+                job.key, job.text, job.voice, plan=job.plan, store=job.store)
         elapsed = time.monotonic() - started
         synth_s, processing_s = result.pop("_timing", (0.0, elapsed))
         duration = float(result.get("duration", 0))
@@ -1347,7 +1373,7 @@ def prefetch_document(doc_id: int, voice: str, token: object, texts: List[str]) 
     # voice, the same rules for every sentence in it.
     rules = substitute.rules_for(None, voice, engine_of(voice))
     for text in texts[:TTS_LOOKAHEAD]:
-        spoken, _ = substitute.apply(text, rules)
+        spoken, edits = substitute.apply(text, rules)
         if not _has_speech(spoken):
             continue
         key = _key(text, voice, spoken)
@@ -1357,7 +1383,7 @@ def prefetch_document(doc_id: int, voice: str, token: object, texts: List[str]) 
             continue
         if len(_speculative) >= _MAX_PREFETCH_PENDING:
             break
-        job = _new_job(key, text, voice, foreground=False)
+        job = _new_job(key, text, voice, (spoken, edits), foreground=False)
         job.owners.add(owner)
         _speculative[key] = job
     _dispatch()
@@ -1450,10 +1476,31 @@ def _read_cache(key: str) -> Optional[dict]:
     return meta
 
 
+def _write_cache(key: str, audio_bytes: bytes, meta: dict) -> None:
+    # Write-then-rename so a reader never sees a half-written entry, and the
+    # pair only becomes visible once both files are complete (meta last: the
+    # cache probe requires both, audio first makes the pair appear atomic).
+    audio_path = _CACHE / f"{key}.{AUDIO_FORMAT}"
+    meta_path = _CACHE / f"{key}.json"
+    tmp_audio = audio_path.with_suffix(audio_path.suffix + ".tmp")
+    tmp_meta = meta_path.with_suffix(".json.tmp")
+    tmp_audio.write_bytes(audio_bytes)
+    tmp_meta.write_text(json.dumps(meta))
+    os.replace(tmp_audio, audio_path)
+    os.replace(tmp_meta, meta_path)
+    try:
+        _maybe_sweep_audio_cache()
+    except Exception:
+        # Housekeeping must never fail a clip that was synthesized and stored.
+        log.warning("audio cache sweep failed", exc_info=True)
+
+
 def _process_and_store(key: str, text: str, audio_bytes: bytes,
                        raw_words: List[dict], kbps: Optional[int] = None,
-                       edits: Optional[List[substitute.Edit]] = None) -> dict:
-    """Build the word map for already-final audio and write the cache entry.
+                       edits: Optional[List[substitute.Edit]] = None,
+                       store: bool = True) -> dict:
+    """Build the word map for already-final audio and, unless `store` is False,
+    write the cache entry.
 
     `text` is what the engine was given. `edits` says how that differs from
     the text the reader is looking at (substitute.py), and the word map is
@@ -1506,22 +1553,8 @@ def _process_and_store(key: str, text: str, audio_bytes: bytes,
             # deliberately ignores bitrate, so 15k+ existing clips survive a
             # settings change.
             "kbps": kbps}
-    # Write-then-rename so a reader never sees a half-written entry, and the
-    # pair only becomes visible once both files are complete (meta last: the
-    # cache probe requires both, audio first makes the pair appear atomic).
-    audio_path = _CACHE / f"{key}.{AUDIO_FORMAT}"
-    meta_path = _CACHE / f"{key}.json"
-    tmp_audio = audio_path.with_suffix(audio_path.suffix + ".tmp")
-    tmp_meta = meta_path.with_suffix(".json.tmp")
-    tmp_audio.write_bytes(audio_bytes)
-    tmp_meta.write_text(json.dumps(meta))
-    os.replace(tmp_audio, audio_path)
-    os.replace(tmp_meta, meta_path)
-    try:
-        _maybe_sweep_audio_cache()
-    except Exception:
-        # Housekeeping must never fail a clip that was synthesized and stored.
-        log.warning("audio cache sweep failed", exc_info=True)
+    if store:
+        _write_cache(key, audio_bytes, meta)
 
     meta["audio_b64"] = base64.b64encode(audio_bytes).decode("ascii")
     meta["cached"] = False
@@ -1569,7 +1602,7 @@ async def _ask_pocket(text: str, voice: str) -> bytes:
 
 
 async def _synth_pocket(key: str, text: str, edits: List[substitute.Edit],
-                        voice: str) -> dict:
+                        voice: str, store: bool = True) -> dict:
     if not POCKET_URL:
         raise RuntimeError("Pocket TTS is not configured")
     started = time.monotonic()
@@ -1581,19 +1614,21 @@ async def _synth_pocket(key: str, text: str, edits: List[substitute.Edit],
     if audio is None:
         raise RuntimeError("Could not encode Pocket TTS audio as MP3")
     result = await asyncio.to_thread(_process_and_store, key, text, audio, [],
-                                     AUDIO_BITRATE_KBPS, edits)
+                                     AUDIO_BITRATE_KBPS, edits, store)
     result["_timing"] = (synth_s, time.monotonic() - started - synth_s)
     return result
 
 
-async def _synth_uncached(key: str, text: str, voice: str) -> dict:
-    # The owner's substitutions are applied here, once, so the engine is given
-    # the words that should be spoken and the word map is built against them.
-    # The edits travel with the text so the timings can be put back on the
-    # reader's own words (see _process_and_store).
-    spoken, edits = substitute.plan(text, None, voice, engine_of(voice))
+async def _synth_uncached(key: str, text: str, voice: str, *,
+                          plan: Optional[tuple[str, List[substitute.Edit]]] = None,
+                          store: bool = True) -> dict:
+    # `plan` is the owner's substitutions as they were when `key` was made, so
+    # the engine says the words the clip is filed under. The edits travel with
+    # the text so the timings can be put back on the reader's own words (see
+    # _process_and_store).
+    spoken, edits = plan or substitute.plan(text, None, voice, engine_of(voice))
     if voice in _POCKET_VOICES:
-        return await _synth_pocket(key, spoken, edits, voice)
+        return await _synth_pocket(key, spoken, edits, voice, store)
     started = time.monotonic()
     synth_s = 0.0
 
@@ -1647,7 +1682,7 @@ async def _synth_uncached(key: str, text: str, voice: str) -> dict:
             audio, kbps = encoded, AUDIO_BITRATE_KBPS
 
     result = await asyncio.to_thread(_process_and_store, key, spoken, audio,
-                                     raw_words, kbps, edits)
+                                     raw_words, kbps, edits, store)
     result["_timing"] = (synth_s, time.monotonic() - started - synth_s)
     return result
 
@@ -1694,14 +1729,16 @@ def _silence_payload() -> dict:
             "audio_b64": base64.b64encode(_SILENCE_MP3).decode("ascii")}
 
 
-async def synthesize(text: str, voice: str, speed: float = 1.0, timing: bool = False) -> dict:
+async def synthesize(text: str, voice: str, speed: float = 1.0, timing: bool = False,
+                     store: bool = True) -> dict:
     """Return {format, audio_b64, words:[{start,end,cs,ce}], duration}. Cached on disk.
 
     `speed` is accepted for API compatibility but ignored: audio is always
     generated at 1.0× and clients set their player's playback rate instead.
     `timing` adds a `timing` object (see _timing_payload) for the caller that asked.
+    `store=False` may read the disk cache but adds nothing to it.
     """
-    result = await _synthesize(text, voice)
+    result = await _synthesize(text, voice, store)
     if not timing:
         result.pop("timing", None)
     elif "timing" not in result:
@@ -1710,11 +1747,11 @@ async def synthesize(text: str, voice: str, speed: float = 1.0, timing: bool = F
     return result
 
 
-async def _synthesize(text: str, voice: str) -> dict:
+async def _synthesize(text: str, voice: str, store: bool = True) -> dict:
     # The owner's substitutions, before anything else: the cache key has to
     # describe the clip that is actually going to be made, and a sentence with
     # nothing to say is silence whichever way it is written.
-    spoken, _ = substitute.plan(text, None, voice, engine_of(voice))
+    spoken, edits = substitute.plan(text, None, voice, engine_of(voice))
     # Before the cache: a divider is the same 676 bytes every time, and asking
     # Kokoro for it is what stalls playback (see _has_speech).
     if not _has_speech(spoken):
@@ -1728,8 +1765,10 @@ async def _synthesize(text: str, voice: str) -> dict:
         return _client_payload(cached)
 
     future = _inflight.get(key)
+    if future is None and not store:
+        return await _synthesize_once(text, voice, (spoken, edits))
     if future is None:
-        job = _new_job(key, text, voice, foreground=True)
+        job = _new_job(key, text, voice, (spoken, edits), foreground=True)
         _demand[key] = job
         future = job.future
     elif key in _speculative:
@@ -1739,6 +1778,22 @@ async def _synthesize(text: str, voice: str) -> dict:
     _dispatch()
     # Shallow copy: coalesced callers share the payload but not the dict.
     return _client_payload(dict(await asyncio.shield(future)))
+
+
+async def _synthesize_once(text: str, voice: str,
+                           plan: tuple[str, List[substitute.Edit]]) -> dict:
+    """A clip that is not cached. Its key is its own, so a reader asking for the
+    same sentence never joins a job that will leave nothing on disk."""
+    job = _new_job("once:" + uuid.uuid4().hex, text, voice, plan, foreground=True, store=False)
+    _demand[job.key] = job
+    _dispatch()
+    try:
+        return _client_payload(dict(await asyncio.shield(job.future)))
+    finally:
+        # Still queued means the caller left: nobody else can use the result.
+        if _demand.pop(job.key, None) is not None:
+            _inflight.pop(job.key, None)
+            job.future.cancel()
 
 
 def _client_payload(meta: dict) -> dict:

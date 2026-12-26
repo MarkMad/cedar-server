@@ -11,6 +11,9 @@ from cedar import auth, tts
 from conftest import AUTH, TTS_AUTH
 
 
+_synthesize = tts.synthesize  # the real one, before conftest's stub
+
+
 def _wav(frames: int = 2400, rate: int = 24_000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as out:
@@ -90,14 +93,54 @@ def test_alias_maps_to_a_kokoro_voice(client, monkeypatch):
     seen: list[str] = []
     original = tts.synthesize
 
-    async def spy(text, voice, speed=1.0):
+    async def spy(text, voice, **options):
         seen.append(voice)
-        return await original(text, voice, speed)
+        return await original(text, voice, **options)
 
     monkeypatch.setattr(tts, "synthesize", spy)
     assert _speech(client, voice="alloy").status_code == 200
     assert _speech(client, voice="af_bella").status_code == 200
     assert seen == ["af_alloy", "af_bella"]
+
+
+def test_mp3_leaves_nothing_in_the_disk_cache(client, monkeypatch, tmp_path):
+    """The TTS-only key must not be able to fill the owner's disk, but may use
+    what the reader has already cached."""
+    monkeypatch.setattr(tts, "synthesize", _synthesize)
+    monkeypatch.setattr(tts, "_CACHE", tmp_path)
+    monkeypatch.setattr(tts, "_probe", lambda: False)
+    asked: list[str] = []
+
+    async def ask(text, voice, fmt):
+        asked.append(text)
+        return tts._SILENCE_MP3, []
+
+    monkeypatch.setattr(tts, "_ask_kokoro", ask)
+    for _ in range(2):
+        r = _speech(client, input="Nothing is kept.", voice="af_heart")
+        assert r.content == tts._SILENCE_MP3
+    assert asked == ["Nothing is kept."] * 2
+    assert not list(tmp_path.iterdir()) and not tts._inflight
+
+    assert client.post("/api/live/tts", headers=AUTH,
+                       json={"text": "Nothing is kept.", "voice": "af_heart"}).status_code == 200
+    assert len(list(tmp_path.iterdir())) == 2  # the reader's own request is cached
+    assert _speech(client, input="Nothing is kept.", voice="af_heart").status_code == 200
+    assert len(asked) == 3  # and /v1 is served from it
+
+
+def test_abandoned_mp3_request_leaves_the_queue(monkeypatch):
+    async def run():
+        monkeypatch.setattr(tts, "TTS_CONCURRENCY", 0)  # nothing ever starts
+        task = asyncio.create_task(_synthesize("Never mind.", "af_heart", store=False))
+        while not tts._demand:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not tts._demand and not tts._inflight
+
+    asyncio.run(run())
 
 
 # --- wav / pcm ---------------------------------------------------------------
