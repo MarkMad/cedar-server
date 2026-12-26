@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import re
 
-from .config import DEFAULT_VOICE
+from .config import DEFAULT_VOICE, OMNIVOICE_URL
 
 # Languages Kokoro has voices for. Everything else detects as None: pinning a
 # German document to an English voice is what already happens by default, and
@@ -171,6 +171,36 @@ _SCRIPT_SHARE = 0.15
 # _script_lang's answer when the writing system settles that nothing here can
 # read the text — distinct from None, which hands the decision on to the words.
 _NO_VOICE = ""
+
+
+# Tagalog's function words. Ones it shares with a list above ("sa", "na", "at",
+# "may", "si", "para", "pero") are left out, for the reason given there.
+_TAGALOG_WORDS = {
+    "ang", "ng", "mga", "ay", "nang", "ito", "iyon", "siya", "niya", "ako", "ko",
+    "ikaw", "ka", "mo", "kami", "namin", "tayo", "natin", "kayo", "ninyo", "sila",
+    "nila", "kanya", "kanyang", "kanila", "kanilang", "aking", "iyong", "hindi",
+    "huwag", "wala", "walang", "mayroon", "kung", "kapag", "dahil", "habang",
+    "upang", "ngunit", "subalit", "kaya", "naman", "lamang", "lang", "din", "rin",
+    "daw", "raw", "pa", "ba", "po", "nga", "yung", "isang", "isa", "lahat", "bawat",
+    "ano", "sino", "saan", "kailan", "paano", "bakit", "dito", "doon", "noong",
+    "ngayon", "kanina", "bago", "pagkatapos", "mula", "hanggang", "tungkol", "ayon",
+    "maging", "kundi", "gayon", "ganito", "nito", "niyang", "siyang", "itong",
+    "kay", "nina", "sina", "ni", "nasa", "pang", "nating", "naming", "akong",
+}
+
+
+def enable_tagalog() -> None:
+    """Make Tagalog a language Cedar can read. Only OmniVoice speaks it, so
+    without that engine a Tagalog text stays undetected, like any other language
+    nothing here has a voice for."""
+    LANG_LABEL["tl"] = "Tagalog"
+    _SPEAKS["tl"] = ("t",)
+    _DEFAULT["tl"] = "tf_omni_maya"
+    _WORDS["tl"] = _TAGALOG_WORDS
+
+
+if OMNIVOICE_URL:
+    enable_tagalog()
 
 
 def _script_lang(text: str) -> str | None:

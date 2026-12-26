@@ -51,6 +51,13 @@ POCKET_QUANTIZE = os.environ.get(
     "CEDAR_POCKET_QUANTIZE", "0"
 ).strip().lower() in ("1", "true", "yes")
 
+# Empty unless the optional OmniVoice Compose override is in use. The version and
+# step count are the engine's identity, handed to both sides by that override:
+# either one changes the audio, so the cache prefix carries them (tts._key).
+OMNIVOICE_URL = os.environ.get("CEDAR_OMNIVOICE_URL", "").rstrip("/")
+OMNIVOICE_VERSION = os.environ.get("CEDAR_OMNIVOICE_VERSION", "").strip() or "0.2.1"
+OMNIVOICE_STEPS = int(os.environ.get("CEDAR_OMNIVOICE_STEPS", "").strip() or "32")
+
 # The owner key. Every /api/* request except /api/health must present it. Empty
 # here means "generate one on first start and keep it in KEY_PATH" (see auth.py).
 CEDAR_KEY = os.environ.get("CEDAR_KEY", "").strip()

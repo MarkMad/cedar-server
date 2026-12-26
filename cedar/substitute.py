@@ -41,8 +41,8 @@ language comes from the voice, which is chosen to speak the language the text
 is in; "*" rules apply whatever the language turns out to be.
 
 A respelling that suits one engine's G2P can sound wrong on another, so each
-language's rules may also be scoped to an engine ("kokoro" or "pocket"; "*"
-for both). The stored form is ``{language: {engine: {word: replacement}}}``.
+language's rules may also be scoped to an engine ("kokoro", "pocket" or
+"omnivoice"; "*" for all). The stored form is ``{language: {engine: {word: replacement}}}``.
 The older flat ``{language: {word: replacement}}`` is still accepted and means
 "every engine". Where several rules name the same word the most specific wins:
 language + engine, then the language's own, then "*" + engine, then "*".
@@ -68,8 +68,9 @@ KNOB = "substitutions"
 ANY = "*"
 
 # The engines a rule can be scoped to. The engine is the voice's: Pocket's
-# voices (cloned ones included) run on Pocket, every other voice on Kokoro.
-ENGINES = ("kokoro", "pocket")
+# voices (cloned ones included) run on Pocket, "_omni_" voices on OmniVoice, every other
+# voice on Kokoro.
+ENGINES = ("kokoro", "pocket", "omnivoice")
 
 # Bounds. The rules are owner-supplied text that runs over every sentence the
 # server ever speaks, so they are capped like any other input: a runaway map

@@ -36,9 +36,9 @@ async def _kokoro_ok() -> bool:
     async with _health_lock:
         if time.monotonic() - _health[0] < _HEALTH_TTL_S:
             return _health[1]
-        # Keep the app's existing kokoro_ok field meaningful when Pocket is the
-        # selected voice and Kokoro happens to be unavailable.
-        ok = await tts.health() or await tts.pocket_health()
+        # Keep the app's existing kokoro_ok field meaningful when another engine's
+        # voice is selected and Kokoro happens to be unavailable.
+        ok = await tts.health() or await tts.pocket_health() or await tts.omnivoice_health()
         _health = (time.monotonic(), ok)
         return ok
 
@@ -104,6 +104,7 @@ _INTROS = {
     "j": "こんにちは。これが私の声です。本や記事を、この声で読み上げます。",
     "p": "Olá, eu sou {name}. Esta é a minha voz. Escolha-me e eu leio seus livros e artigos.",
     "z": "你好！这是我的声音。选择我，我来为你朗读书籍和文章。",
+    "t": "Kumusta! Ako si {name}. Ganito ang aking boses. Piliin mo ako, at babasahin ko nang malakas ang iyong mga aklat.",
     "r": "Здравствуйте, я {name}. Так звучит мой голос. Выберите меня, и я прочитаю ваши книги и статьи.",
 }
 
@@ -250,8 +251,14 @@ def _preview_voice(language: str | None, engine: str | None) -> str:
         if not pocket:
             raise HTTPException(400, "No Pocket voice is available.")
         voice = pocket[0]
-    elif engine == "kokoro" and tts.is_pocket_voice(voice):
+    elif engine == "omnivoice" and tts.engine_of(voice) != "omnivoice":
+        if not tts.OMNIVOICE_URL:
+            raise HTTPException(400, "No OmniVoice voice is available.")
+        voice = "tf_omni_maya" if code == "tl" else "af_omni_ava"
+    elif engine == "kokoro" and tts.engine_of(voice) != "kokoro":
         voice = lang.default_voice(code) or lang.DEFAULT_VOICE
+        if tts.engine_of(voice) != "kokoro":  # Kokoro has no voice for this language
+            voice = "af_heart"
     return voice
 
 

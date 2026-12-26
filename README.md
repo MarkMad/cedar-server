@@ -269,6 +269,55 @@ Linux they belong to uid 1000 rather than to you. A cloned voice is a Pocket
 voice in every other respect: it has no word timestamps, so its highlight is
 estimated the same way.
 
+### Optional: OmniVoice voices (English and Tagalog)
+
+With an NVIDIA GPU, [OmniVoice](https://github.com/k2-fsa/OmniVoice) adds four
+voices: Ava and Noah in English, Maya and Andres in Tagalog, which Kokoro does not
+speak. Kokoro keeps every language it has. You need the NVIDIA driver, the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
+about 4.5 GB of free video memory and 12 GB of disk:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.omnivoice.yml up -d --build
+```
+
+If you also use Pocket, add `-f docker-compose.pocket.yml` before `up`. The first start
+downloads the model (about 3 GB); the voices appear in the app's picker once it is loaded.
+
+**The model weights are licensed CC-BY-NC: non-commercial use only.** Cedar's own
+license does not change that.
+
+- **Tagalog documents** are recognized when they are imported and read by Maya
+  unless you pick another voice. Documents imported before you added OmniVoice were
+  not recognized: import them again, or choose the voice for them yourself.
+- **Highlighting is estimated**, as it is for Pocket: OmniVoice reports no word times.
+- **Numbers** are read from the digits. Years, prices and "12,500" usually come out
+  right; a long bare number such as "2345" may not. A
+  [word substitution](#word-substitutions) scoped to `omnivoice` fixes one that matters.
+- **Speed:** an RTX 4080 SUPER needs about 0.15 to 0.3 seconds per second of speech.
+  `CEDAR_OMNIVOICE_STEPS=16` in `.env` halves that at some cost in quality; changing it
+  makes the voices and their cached audio again.
+
+How good is the Tagalog? OmniVoice was trained on very little of it, so it was checked:
+a speech recognizer misheard 2 to 6% of the words of the two voices over twelve
+sentences, against 11% for recordings of real speakers reading the same ones. That
+says the words are clear, not that the accent is native; listen before you settle on it.
+
+**Your own recordings.** Put a WAV of one speaker, 3 to 10 seconds of clean speech, in
+`voices/` and name it in `voices/omnivoice.json` (copy `voices/omnivoice.example.json`):
+
+```json
+{
+  "lola": { "id": "tf_omni_lola", "file": "lola.wav", "text": "The exact words the recording says." }
+}
+```
+
+The id starts with the language and gender: `tf_`/`tm_` for Tagalog, `af_`/`am_` for
+English. Record in the language the voice will read, or its accent carries over. Then
+run `docker compose -f docker-compose.yml -f docker-compose.omnivoice.yml restart omnivoice`.
+If you replace a recording later, give it a new id, because audio already cached under the old one is
+kept. Use only voices you have permission to copy.
+
 ### Voice blends
 
 Kokoro can average two voices into one, so Cedar offers a few blends in the voice
@@ -387,7 +436,7 @@ override is available if you already have a certificate trusted by your devices:
 2. Give the Cedar process (UID/GID 1000) read access to that directory and key.
    Keep the private key restricted, for example to its owner and group with mode 0640.
 3. Run `docker compose -f docker-compose.yml -f docker-compose.https.yml up -d --build`.
-   For Pocket, add `-f docker-compose.pocket.yml` before `up`.
+   For Pocket or OmniVoice, add its `-f docker-compose.….yml` before `up`.
 4. Update the app's server address to `https://your-hostname:8000` (or your configured port).
 
 This override serves HTTPS on the existing port; it does not issue or renew
@@ -516,8 +565,8 @@ curl -X PUT -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' 
 
 The map is `{language: {word: replacement}}`, with `"*"` for the rules that
 hold in every language. A respelling that suits one engine can sound wrong on
-the other, so a language's rules can also be scoped to an engine, `kokoro` or
-`pocket` (cloned voices are Pocket), with `"*"` meaning both:
+another, so a language's rules can also be scoped to an engine, `kokoro`,
+`pocket` or `omnivoice` (the voice decides which), with `"*"` meaning all of them:
 
 ```json
 {"en": {"Mr.": "Mister", "pocket": {"Kokoro": "Ko-ko-ro"}, "kokoro": {"Kokoro": "Koh-KOH-roh"}}}

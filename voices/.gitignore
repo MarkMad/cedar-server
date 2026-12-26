@@ -4,3 +4,4 @@
 *.wav
 *.safetensors
 manifest.json
+omnivoice.json

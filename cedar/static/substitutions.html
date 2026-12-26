@@ -75,7 +75,7 @@
       </table>
       <p class="hint" id="empty" hidden>No rules match this filter.</p>
       <p class="hint">Lang is a two-letter code (en, es, ...) or * for every language.
-         Engine "Both" applies to Kokoro and Pocket. The most specific rule wins:
+         Engine "Every" applies to Kokoro, Pocket and OmniVoice. The most specific rule wins:
          language + engine, language, * + engine, *. Replacements are respelled text,
          not phoneme markup. Match case replaces "US" but not "us"; where a case-matching
          and an ordinary rule both fit the same word in one layer, the case-matching one is used.</p>
@@ -93,18 +93,19 @@
 </main>
 <script>
 "use strict";
-const ENGINES = [["*", "Both"], ["kokoro", "Kokoro"], ["pocket", "Pocket"]];
+const ENGINES = [["*", "Every"], ["kokoro", "Kokoro"], ["pocket", "Pocket"], ["omnivoice", "OmniVoice"]];
 const MAX_RULES = 500, MAX_PER_LANG = 200, MAX_WORD = 64, MAX_REPL = 200;
 const BREAKING = /[\[\]{}|]|--/;
 const $ = (id) => document.getElementById(id);
 let rows = [];       // [{lang, engine, word, repl, matchCase}]
 let snapshot = "";   // the server's rules as last read, canonical JSON
-let engineFilter = "all";   // "all", "kokoro", "pocket" or "*" (Both); not remembered across reloads
-const FILTERS = [["all", "All"], ["kokoro", "Kokoro"], ["pocket", "Pocket"], ["*", "Both"]];
+let engineFilter = "all";   // "all", an engine or "*" (every engine); not remembered across reloads
+const FILTERS = [["all", "All"], ["kokoro", "Kokoro"], ["pocket", "Pocket"], ["omnivoice", "OmniVoice"],
+                 ["*", "Every engine"]];
 
 // Whether a rule applies under the filter: Kokoro shows what Kokoro says
-// (its own rules and the ones for both), Pocket likewise, Both only the
-// rules that hold for both.
+// (its own rules and the ones for every engine), the others likewise, and
+// "Every engine" only the rules that hold for all of them.
 function inFilter(r, filter) {
   if (filter === "all") return true;
   if (filter === "*") return r.engine === "*";
@@ -390,7 +391,7 @@ $("reload").addEventListener("click", () => load(true));
 
 const EXPORT_FORMAT = "cedar-substitutions";
 const MAX_IMPORT_BYTES = 1_000_000;
-const ENGINE_KEYS = ["*", "kokoro", "pocket"];
+const ENGINE_KEYS = ["*", "kokoro", "pocket", "omnivoice"];
 
 // What is in the editor now (saved or not, filter or no filter) as a file.
 $("export").addEventListener("click", () => {

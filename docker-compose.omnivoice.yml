@@ -1,0 +1,49 @@
+# Add OmniVoice voices (English and Tagalog) to Cedar. Kokoro stays as it is.
+# Needs an NVIDIA GPU and the NVIDIA Container Toolkit.
+#   docker compose -f docker-compose.yml -f docker-compose.omnivoice.yml up -d --build
+# With Pocket as well, name both overrides:
+#   docker compose -f docker-compose.yml -f docker-compose.pocket.yml \
+#     -f docker-compose.omnivoice.yml up -d --build
+#
+# The model weights are CC-BY-NC: non-commercial use only.
+services:
+  omnivoice:
+    build:
+      context: .
+      dockerfile: Dockerfile.omnivoice
+      args:
+        OMNIVOICE_VERSION: ${CEDAR_OMNIVOICE_VERSION:-0.2.1}
+    image: cedar-omnivoice:${CEDAR_OMNIVOICE_VERSION:-0.2.1}
+    restart: unless-stopped
+    environment:
+      CEDAR_OMNIVOICE_STEPS: ${CEDAR_OMNIVOICE_STEPS:-32}
+    volumes:
+      - omnivoice-models:/models
+      - omnivoice-state:/state
+      - ./voices:/voices:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # No published port: only Cedar talks to it, over the private network.
+
+  cedar:
+    environment:
+      CEDAR_OMNIVOICE_URL: http://omnivoice:8000
+      # The engine's identity, so a cached clip always belongs to the engine
+      # that made it. Both sides read the same .env values.
+      CEDAR_OMNIVOICE_VERSION: ${CEDAR_OMNIVOICE_VERSION:-0.2.1}
+      CEDAR_OMNIVOICE_STEPS: ${CEDAR_OMNIVOICE_STEPS:-32}
+    depends_on:
+      - omnivoice
+
+volumes:
+  omnivoice-models:
+  omnivoice-state:

@@ -53,9 +53,10 @@ from urllib.parse import quote
 import anyio
 import httpx
 
-from . import blends, substitute
+from . import blends, lang, substitute
 from .config import (AUDIO_BITRATE_KBPS, AUDIO_CACHE_GB, AUDIO_DIR, AUDIO_FORMAT,
-                     AUDIO_SOURCE_FORMAT, KOKORO_URL, POCKET_IMPL, POCKET_MODEL,
+                     AUDIO_SOURCE_FORMAT, KOKORO_URL, OMNIVOICE_STEPS, OMNIVOICE_URL,
+                     OMNIVOICE_VERSION, POCKET_IMPL, POCKET_MODEL,
                      POCKET_QUANTIZE, POCKET_URL, POCKET_VERSION,
                      POCKET_VOICE_BASE, POCKET_VOICES_DIR,
                      TTS_CONCURRENCY, TTS_LOOKAHEAD, TTS_TIMEOUT)
@@ -687,6 +688,13 @@ def _register_cloned_voices() -> Dict[str, str]:
 _register_cloned_voices()
 
 
+# OmniVoice voices are told by their id alone ("af_omni_ava"): the engine owns the
+# list, the owner's recordings included, and is asked for it (list_voices).
+_OMNI_ID = re.compile(r"^[a-z][fm]_omni_[a-z0-9_]+$")
+# OmniVoice's own code for a language, where it is not Cedar's.
+_OMNI_LANG = {"tl": "fil"}
+
+
 def _key(text: str, voice: str, spoken: Optional[str] = None) -> str:
     # The "1.00" segment is the speed that used to be part of the key. All
     # first-party clients have always requested 1.0 (tempo is playback-rate,
@@ -707,6 +715,8 @@ def _key(text: str, voice: str, spoken: Optional[str] = None) -> str:
     if voice in _POCKET_VOICES:
         engine = (f"pocket|{POCKET_IMPL}|{POCKET_MODEL}|{POCKET_VERSION}|"
                   f"{'int8' if POCKET_QUANTIZE else 'f32'}|")
+    elif is_omnivoice_voice(voice):
+        engine = f"omnivoice|{OMNIVOICE_VERSION}|{OMNIVOICE_STEPS}|"
     # A blend is keyed by the mix the engine speaks, not by the id the client
     # asked for, so the catalog id and the mix behind it share one cache entry
     # and a changed blend definition cannot serve stale audio.
@@ -1069,6 +1079,10 @@ def is_pocket_voice(voice: str | None) -> bool:
     return voice in _POCKET_VOICES
 
 
+def is_omnivoice_voice(voice: str | None) -> bool:
+    return bool(voice) and _OMNI_ID.match(voice) is not None
+
+
 def pocket_voice_ids() -> list[str]:
     """Every Pocket voice id, the owner's cloned ones included."""
     return sorted(_POCKET_VOICES)
@@ -1076,7 +1090,9 @@ def pocket_voice_ids() -> list[str]:
 
 def engine_of(voice: str | None) -> str:
     """The engine that speaks `voice`, as substitution rules name it."""
-    return "pocket" if is_pocket_voice(voice) else "kokoro"
+    if is_pocket_voice(voice):
+        return "pocket"
+    return "omnivoice" if is_omnivoice_voice(voice) else "kokoro"
 
 
 def pocket_streaming_available(voice: str | None) -> bool:
@@ -1220,8 +1236,8 @@ async def _run_raw_job(job: _RawJob) -> None:
     started = time.monotonic()
     try:
         async with asyncio.timeout(TTS_TIMEOUT):
-            if job.voice in _POCKET_VOICES:
-                wav = await _ask_pocket(job.text, job.voice)
+            if engine_of(job.voice) != "kokoro":
+                wav = await _ask_wav_engine(job.text, job.voice)
             else:
                 wav, _ = await _ask_kokoro(job.text, job.voice, "wav")
         if not wav:
@@ -1257,8 +1273,7 @@ async def synthesize_raw(text: str, voice: str, *, substitutions: bool = True) -
         return _silence_wav()
     if _closing:
         raise RuntimeError("synthesis is shutting down")
-    if voice in _POCKET_VOICES and not POCKET_URL:
-        raise RuntimeError("Pocket TTS is not configured")
+    _require_engine(voice)
     future = asyncio.get_running_loop().create_future()
     future.add_done_callback(_retrieve_exception)
     job = _RawJob("raw:" + uuid.uuid4().hex, spoken, voice, future)
@@ -1390,8 +1405,9 @@ def prefetch_document(doc_id: int, voice: str, token: object, texts: List[str]) 
 
 
 def prefetch_live_page(voice: str, texts: List[str]) -> None:
-    """Warm Pocket's first live-reading clips while the client displays the page."""
-    if voice not in _POCKET_VOICES or not TTS_LOOKAHEAD or not texts:
+    """Warm the first live-reading clips while the client displays the page, for the
+    engines that are slower to start than Kokoro."""
+    if engine_of(voice) == "kokoro" or not TTS_LOOKAHEAD or not texts:
         return
     # Document ids are positive, so -1 is a separate window for the latest
     # captured page. A new page discards stale queued work but keeps an active
@@ -1601,18 +1617,47 @@ async def _ask_pocket(text: str, voice: str) -> bytes:
         return resp.content
 
 
-async def _synth_pocket(key: str, text: str, edits: List[substitute.Edit],
-                        voice: str, store: bool = True) -> dict:
-    if not POCKET_URL:
+async def _ask_omnivoice(text: str, voice: str) -> bytes:
+    """The OmniVoice container's /tts (docker/omnivoice/server.py): JSON in, WAV out."""
+    language = lang.language_of(voice)
+    async with _synthesis_client() as client:
+        resp = await client.post(f"{OMNIVOICE_URL}/tts", json={
+            # The engine reads "[laughter]" and the like as stage directions, so
+            # the book's own brackets become parentheses, as they do for Kokoro.
+            "text": _speakable(text), "voice": voice,
+            "language": _OMNI_LANG.get(language or "", language),
+        })
+        resp.raise_for_status()
+        if not resp.content:
+            raise ValueError("OmniVoice returned empty audio")
+        return resp.content
+
+
+def _require_engine(voice: str) -> None:
+    """Refuse a voice whose optional engine this server does not run."""
+    engine = engine_of(voice)
+    if engine == "pocket" and not POCKET_URL:
         raise RuntimeError("Pocket TTS is not configured")
+    if engine == "omnivoice" and not OMNIVOICE_URL:
+        raise RuntimeError("OmniVoice is not configured")
+
+
+async def _ask_wav_engine(text: str, voice: str) -> bytes:
+    """A WAV from the engine behind `voice`, for the engines that only speak WAV."""
+    return await (_ask_pocket if is_pocket_voice(voice) else _ask_omnivoice)(text, voice)
+
+
+async def _synth_wav_engine(key: str, text: str, edits: List[substitute.Edit],
+                            voice: str, store: bool = True) -> dict:
+    _require_engine(voice)
     started = time.monotonic()
-    wav = await _ask_pocket(text, voice)
+    wav = await _ask_wav_engine(text, voice)
     synth_s = time.monotonic() - started
-    # Cedar's client contract is MP3. Unlike Kokoro, Pocket cannot supply an
-    # MP3 fallback, so an encoder failure must be visible to the caller.
+    # Cedar's client contract is MP3. Unlike Kokoro, these engines cannot supply
+    # an MP3 fallback, so an encoder failure must be visible to the caller.
     audio = await asyncio.get_running_loop().run_in_executor(_ENCODE_POOL, _encode, wav)
     if audio is None:
-        raise RuntimeError("Could not encode Pocket TTS audio as MP3")
+        raise RuntimeError(f"Could not encode {engine_of(voice)} audio as MP3")
     result = await asyncio.to_thread(_process_and_store, key, text, audio, [],
                                      AUDIO_BITRATE_KBPS, edits, store)
     result["_timing"] = (synth_s, time.monotonic() - started - synth_s)
@@ -1627,8 +1672,8 @@ async def _synth_uncached(key: str, text: str, voice: str, *,
     # the text so the timings can be put back on the reader's own words (see
     # _process_and_store).
     spoken, edits = plan or substitute.plan(text, None, voice, engine_of(voice))
-    if voice in _POCKET_VOICES:
-        return await _synth_pocket(key, spoken, edits, voice, store)
+    if engine_of(voice) != "kokoro":
+        return await _synth_wav_engine(key, spoken, edits, voice, store)
     started = time.monotonic()
     synth_s = 0.0
 
@@ -1833,7 +1878,31 @@ async def list_voices() -> List[str]:
     out = [v for v in out if not _LEGACY_VOICE.match(v)]
     if POCKET_URL and await pocket_health():
         out.extend(_POCKET_VOICES)
+    out.extend(await _omnivoice_voices())
     return sorted(set(out))
+
+
+async def _omnivoice_voices() -> List[str]:
+    """What the OmniVoice container can speak now; nothing while it is loading."""
+    if not OMNIVOICE_URL:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            resp = await client.get(f"{OMNIVOICE_URL}/voices")
+            resp.raise_for_status()
+            return [v for v in resp.json()["voices"] if is_omnivoice_voice(v)]
+    except Exception:
+        return []
+
+
+async def omnivoice_health() -> bool:
+    if not OMNIVOICE_URL:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            return (await client.get(f"{OMNIVOICE_URL}/health")).status_code == 200
+    except Exception:
+        return False
 
 
 async def pocket_health() -> bool:

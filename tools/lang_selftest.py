@@ -17,6 +17,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cedar import lang  # noqa: E402
 
+TAGALOG = (
+    "Nakaparada ang kotse sa harap ng bahay mula pa noong madaling araw at walang "
+    "nakakaalam kung kanino ito. Pinag-usapan ito ng mga kapitbahay noong gabi, "
+    "ngunit hindi nila inamin na may nakita sila. Nang tumaas ang araw, lumabas "
+    "ang isang lalaki at sinabi niya na kilala niya ang kotse.")
+
 # (label, expected, text). Expected None = "leave the account voice alone".
 CASES: list[tuple[str, str | None, str]] = [
     # --- languages with a voice ------------------------------------------
@@ -122,6 +128,9 @@ CASES: list[tuple[str, str | None, str]] = [
      "konuşmuşlardı ama hiçbiri bir şey gördüğünü kabul etmek istemedi. Güneş "
      "yükseldiğinde yan evden bir adam çıktı ve arabayı tanıdığını söyledi."),
 
+    # OmniVoice reads it, but this is a server without OmniVoice (see main).
+    ("tagalog, no OmniVoice", None, TAGALOG),
+
     # --- too little to judge: silence, not a guess ------------------------
     ("two words", None, "Hello there."),
     ("short paste", None, "Meeting at four. Bring the report and the second folder."),
@@ -199,6 +208,17 @@ def main() -> int:
         failures += not ok
         scope = "language-wide" if got else "this document"
         print(f"{'ok  ' if ok else 'FAIL'}  {label:36s} -> {scope}")
+
+    # With OmniVoice: Tagalog is read, and no other verdict may move.
+    print()
+    lang.enable_tagalog()
+    for label, want, text in CASES:
+        want = "tl" if text is TAGALOG else want
+        got = lang.detect(text)
+        ok = got == want
+        failures += not ok
+        if not ok or want == "tl":
+            print(f"{'ok  ' if ok else 'FAIL'}  with OmniVoice: {label:28s} want={want} got={got}")
 
     print(f"\n{'PASS' if not failures else str(failures) + ' FAILURE(S)'}")
     return 1 if failures else 0

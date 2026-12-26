@@ -1,0 +1,35 @@
+# OmniVoice, the optional multilingual voice engine behind docker-compose.omnivoice.yml.
+# The library has no server of its own; docker/omnivoice/server.py is one.
+# The model weights are not in the image: they are downloaded on first start, and
+# they are licensed CC-BY-NC (non-commercial use only).
+FROM python:3.12-slim
+ARG OMNIVOICE_VERSION=0.2.1
+
+# Fresh named volumes inherit the ownership set here, so it never runs as root.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libsndfile1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 1000 omnivoice \
+    && useradd --uid 1000 --gid omnivoice --create-home --shell /usr/sbin/nologin omnivoice \
+    && mkdir -p /state /models \
+    && chown omnivoice:omnivoice /state /models
+
+# torch 2.8.0 + CUDA 12.8 is the pair upstream tests with. It carries its own CUDA
+# libraries, so the host only needs the NVIDIA driver and the Container Toolkit.
+RUN pip install --no-cache-dir torch==2.8.0 torchaudio==2.8.0 \
+        --index-url https://download.pytorch.org/whl/cu128
+# omnivoice accepts any transformers from 5.3.0 on; this is the one it was tested with here.
+RUN pip install --no-cache-dir "omnivoice==${OMNIVOICE_VERSION}" "transformers==5.27.1" \
+        "fastapi>=0.115" "uvicorn>=0.30"
+
+WORKDIR /app
+COPY docker/omnivoice/server.py ./server.py
+
+# USE_HUB_KERNELS: transformers would otherwise download code from the Hub, at whatever
+# version is current, and run it while loading the model.
+ENV USE_HUB_KERNELS=NO HF_HOME=/models OMNIVOICE_STATE=/state PYTHONUNBUFFERED=1 \
+    OMNIVOICE_REVISION=3fc979d1cd72492cd679c5ac2611e0d7ac047ba1
+USER omnivoice
+VOLUME ["/state", "/models"]
+EXPOSE 8000
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header"]
